@@ -15,7 +15,11 @@
   | `KlaudeM1_1` … `KlaudeM1_4` | `KlaudeM1-1` … `KlaudeM1-4` |
 
   O GitHub não diferencia maiúsculas de minúsculas no login. Nas ferramentas que exigem minúsculas (a regex de run `v{n}-[a-z0-9-]`), use `klaudem4-1`.
-- **M4 e M1.** Não consigo deduzir o significado com certeza. Leio como **rótulos dos dois grupos** (implementação e bookkeeping). Uma hipótese: são as máquinas onde os agentes rodam (um Mac M4 e um Mac M1). Se for isso, cada máquina guarda só os quatro tokens do seu grupo, e o plano fica mais simples (seção 5).
+- **M4 e M1 (definido pelo dono em 2026-12-13).** São os dois lugares onde os agentes rodam, e cada grupo de contas fica preso ao seu:
+  - **M1**: as sessões do Claude como esta (Claude Code na nuvem, iniciadas pelo dono). Trabalho leve e de bookkeeping.
+  - **M4**: o outro Mac, onde rodam as sessões locais do Claude Code. Implementação em paralelo.
+
+  Consequência: os tokens M4 vivem só no Keychain do Mac M4, e os tokens M1 vivem só nos ambientes de nuvem. Nenhum lugar guarda os 8 tokens, e o lease de cada grupo é local ao seu lugar (seções 5 e 6).
 - **Já existe uma conta de máquina**, `BotCIFlowi`, dona do segredo `PR_CHECK_TOKEN` da varredura semanal (`GIT_AND_PRS.md`). Ela fica de fora deste plano e continua só com CI.
 
 ## 1. Decisão: conta de usuário (bot) ou GitHub App
@@ -154,12 +158,14 @@ Rastreabilidade "qual agente fez o quê": a cadeia é **sessão → conta (lease
 
 | Onde | Para quê | Recomendação |
 |---|---|---|
-| **Keychain do macOS** (máquina onde os agentes rodam) | fonte do dia a dia | **sim**: um item por conta, serviço `flowi-gh/<login>`, conta `<login>`. Se M4 e M1 forem máquinas, cada uma guarda só os 4 tokens do seu grupo |
-| **GCP Secret Manager** (projeto da infra Flowi) | cópia de recuperação e fonte para sessões na nuvem | **sim**: segredo `flowi-gh-<login-minúsculo>`, acesso só do dono e da service account do orquestrador, com versões a cada rotação |
-| Sessões Claude Code na nuvem | agentes que não rodam no Mac | o segredo de rede do ambiente (injetado pelo proxy por host) vale para o ambiente inteiro, não para um agente. Para isolar, use **um ambiente por conta**, ou leia do Secret Manager na partida |
+| **Keychain do Mac M4** | fonte das 4 contas M4 | **sim**: um item por conta, serviço `flowi-gh/<login>`, conta `<login>`. Só os 4 tokens M4 |
+| **GCP Secret Manager** (projeto da infra Flowi) | só cópia de recuperação dos 8 tokens | **sim**: segredo `flowi-gh-<login-minúsculo>`, acesso só do dono e da service account do orquestrador, com versões a cada rotação |
+| **Ambientes de nuvem do Claude Code** (grupo M1) | fonte das 4 contas M1 | **sim**: **um ambiente por conta** (`flowi-m1-1` … `flowi-m1-4`), cada um com o token da sua conta salvo como segredo de rede para `api.github.com`. O proxy injeta o token nas requisições; a sessão nunca vê o valor, e ele não fica em variável, arquivo nem chat. O segredo vale para toda sessão do ambiente, por isso a regra é um ambiente por conta (seção 6). **A confirmar no piloto**: se o segredo de rede atende também o `git push` para `github.com` e o `gh` da sessão, ou se o push continua pela integração GitHub da sessão (o que faria o commit sair com a identidade errada para M1; M1 quase não dá push em produto, mas dá em governança) |
 | Arquivo no repositório, `.env` versionado, chat, issue, PR, worklog, memória do agente | — | **proibido** |
 
 ### 5.2 Como o agente recebe o token
+
+**M4 (Mac M4):**
 
 1. O orquestrador faz o lease de uma conta (seção 6).
 2. Ele lê o token e o injeta **só no ambiente do processo do agente**:
@@ -172,9 +178,16 @@ Rastreabilidade "qual agente fez o quê": a cadeia é **sessão → conta (lease
 4. Push por HTTPS usa o mesmo token pelo helper do `gh` (`gh auth setup-git`, que lê `GH_TOKEN`) ou por `GIT_ASKPASS`. Nunca embutir o token na URL do remote.
 5. O agente nunca imprime o token. O `harm-scan.mjs` ganha um padrão para `github_pat_` e `ghp_` (issue I7).
 
+**M1 (sessões do Claude na nuvem):**
+
+1. O orquestrador escolhe um ambiente `flowi-m1-n` sem sessão ativa e inicia a sessão nele.
+2. O token da conta `KlaudeM1-n` já está salvo no ambiente como segredo de rede, e o proxy o injeta nas chamadas para `api.github.com`. O agente não recebe nem guarda o valor.
+3. A sessão define `FLOWI_GH_ACCOUNT=KlaudeM1-n` como variável **não secreta** do ambiente, para os scripts e trailers saberem qual conta está em uso.
+4. Primeiro passo de toda sessão M1: `gh api user --jq .login` deve devolver `KlaudeM1-n`. Se devolver outro login (o do dono, pela integração GitHub da sessão), a sessão para e avisa, sem escrever nada.
+
 ### 5.3 Rotação, revogação e vazamento
 
-- **Rotação**: a cada 30 dias, escalonada (uma conta por vez, nunca as 8 no mesmo dia). O dono gera o novo token na conta do bot, grava no Keychain e no Secret Manager (nova versão), faz o teste de fumaça da conta e só então revoga o antigo. Um aviso 7 dias antes da expiração sai de um job agendado que lê `token_expira_em` do cadastro (issue I5).
+- **Rotação**: a cada 30 dias, escalonada (uma conta por vez, nunca as 8 no mesmo dia). O dono gera o novo token na conta do bot, grava no lugar do grupo (Keychain do Mac M4, ou segredo de rede do ambiente `flowi-m1-n`) e no Secret Manager (nova versão), faz o teste de fumaça da conta e só então revoga o antigo. Um aviso 7 dias antes da expiração sai de um job agendado que lê `token_expira_em` do cadastro (issue I5).
 - **Revogação de rotina**: conta parada há mais de 30 dias perde o token, e a conta é marcada `suspensa` no cadastro.
 - **Vazamento** (token visto em log, chat, commit, issue ou alerta de secret scanning):
   1. Revogar o token na hora (Settings → Developer settings da conta, ou o dono da organização revoga em *Personal access tokens → Active tokens*).
@@ -191,7 +204,11 @@ Rastreabilidade "qual agente fez o quê": a cadeia é **sessão → conta (lease
 3. Anotar o ID numérico (`gh api users/KlaudeM4-1 --jq .id`) em `contas-bot.local.json`.
 4. Convidar a conta para a organização como Member, na equipe `bots-m4` ou `bots-m1`, e aceitar o convite logado como o bot.
 5. Logado como o bot, gerar o fine-grained PAT da seção 3.2 (30 dias) e aprovar o pedido como dono da organização, se a aprovação estiver ligada.
-6. Gravar o token **direto** no Keychain e no Secret Manager, sem passar por chat nem por arquivo:
+6. Gravar o token **direto** no lugar do grupo e no Secret Manager, sem passar por chat nem por arquivo.
+
+   **Conta M1:** criar o ambiente de nuvem `flowi-m1-n` (rede limitada, com `api.github.com` e `github.com`) e salvar o token nele como segredo de rede, pelo formulário seguro das configurações do ambiente. Uma sessão do Claude nesse ambiente pode abrir esse formulário (`request_credential`), mas o valor é digitado só pelo dono. A cópia no Secret Manager é feita do terminal do dono, com `gcloud secrets versions add flowi-gh-klaudem1-n --data-file=-`, colando o token no `stdin` sem eco.
+
+   **Conta M4:** no Mac M4, gravar no Keychain e copiar para o Secret Manager:
    ```bash
    security add-generic-password -U -s "flowi-gh/KlaudeM4-1" -a KlaudeM4-1 -w
    ```
@@ -213,7 +230,8 @@ Rastreabilidade "qual agente fez o quê": a cadeia é **sessão → conta (lease
   - o lock é atômico por conta: `mkdir ~/.flowi/gh-accounts/<login>.lock` (falha se já existir), com `owner.json` dentro (sessão, PID, run, hora);
   - o heartbeat a cada 60 s atualiza `owner.json`. Um lock sem heartbeat há 10 min é considerado órfão e pode ser tomado, e a tomada é registrada;
   - `leases.jsonl` guarda o histórico (seção 4);
-  - em sessões na nuvem, o mesmo lock vive num backend compartilhado: um objeto no GCS com *precondition* `ifGenerationMatch=0`.
+  - esse lock em arquivo vale para o **Mac M4**;
+  - no **grupo M1 (nuvem)** o lease é o próprio ambiente: a conta `KlaudeM1-n` é usada só por sessões do ambiente `flowi-m1-n`, e o orquestrador inicia **no máximo uma sessão ativa por ambiente**. Antes de iniciar, ele confere as sessões ativas (`list_sessions`) e escolhe um ambiente M1 sem sessão em andamento.
 - **Uma conta, uma sessão.** Duas sessões nunca dividem a mesma conta ao mesmo tempo. Leitura avulsa (consultas de status) pode usar qualquer conta livre do mesmo grupo sem lease longo.
 - **Quando a conta esgota a cota:**
   1. O wrapper `gh` (o `gh()` de `run-orchestrator.mjs` e um equivalente para o agente) detecta "rate limit" e lê `resetAt`.
@@ -259,7 +277,7 @@ Rastreabilidade "qual agente fez o quê": a cadeia é **sessão → conta (lease
 
 | Risco | Controle | Responsável |
 |---|---|---|
-| Vazamento de token | PAT de 30 dias, só em Keychain, Secret Manager e variável de processo; `harm-scan` com padrões de token; secret scanning e push protection; roteiro de vazamento (5.3) | dono (revogação); agente (nunca imprimir) |
+| Vazamento de token | PAT de 30 dias, só no Keychain do Mac M4, no segredo de rede do ambiente M1 e no Secret Manager; `harm-scan` com padrões de token; secret scanning e push protection; roteiro de vazamento (5.3) | dono (revogação); agente (nunca imprimir) |
 | Abuso de permissão (bot faz mais do que devia) | papel Member, permissões da seção 3, sem Admin, Secrets ou Workflows; revisão mensal do audit log filtrado pelos 8 logins | dono |
 | Merge indevido | ruleset em `main` (sem force-push, sem deleção, sem bypass para bots); em `review`, aprovação de CODEOWNER humano; `pr-check` obrigatório; `alwaysPaused` | dono (rulesets); agente (`pr-check`) |
 | Conta banida ou suspensa por política do GitHub | confirmar os Termos antes de criar as 8 (D1); começar com 2; plano B híbrido com App (seção 1); cada conta com e-mail próprio, 2FA e uso só por máquinas; nada de automação que pareça spam (rajadas de issue e comentário) | dono |
@@ -324,7 +342,7 @@ Cada etapa é pequena e pode ser revertida sozinha.
 | D3 | Contas de usuário, App ou híbrido | Contas de usuário para M4 (precisam ser assignee). Para M1, contas se D1 e D2 forem favoráveis, senão App |
 | D4 | Fine-grained ou classic | Fine-grained com 30 dias; classic de escopo mínimo só se o piloto mostrar que Projects v2 não funciona com fine-grained |
 | D5 | M4 com Write em `flowi-infra`? | Não no início: Triage, com PRs de infra abertos e mergeados por humano até haver rulesets (I6) |
-| D6 | Onde guardar os tokens | Keychain da máquina de cada grupo como fonte e Secret Manager do GCP como cópia e para a nuvem |
+| D6 | Onde guardar os tokens | M4 no Keychain do Mac M4; M1 como segredo de rede de um ambiente de nuvem por conta; Secret Manager do GCP só como cópia de recuperação |
 | D7 | Logins com hífen (`KlaudeM4-1`) | Aceitar, porque `_` não é permitido |
-| D8 | M4 e M1 são máquinas? | Se forem, amarrar cada grupo à sua máquina (4 tokens por Keychain). Se forem só rótulos, manter os 8 tokens nas duas máquinas, com lease compartilhado no GCS |
+| D8 | M4 e M1 | **Decidido pelo dono**: M1 são as sessões do Claude na nuvem, M4 é o outro Mac. Cada grupo fica preso ao seu lugar |
 | D9 | Ordem: economias (I4) antes das contas? | Sim, I4 em paralelo ao piloto. Ela reduz o estouro já, sem custo e sem risco nos Termos |
